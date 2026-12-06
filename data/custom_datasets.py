@@ -322,3 +322,106 @@ class ParityDataset(Dataset):
         cumsum = torch.cumsum(negatives, dim=0)
         target = (cumsum % 2 != 0).to(torch.long)
         return vector, target
+
+
+class PointerChasingDataset(Dataset):
+    """
+    Pointer-chasing puzzles: follow a chain of notes from a start letter.
+
+    A puzzle is `n_notes` notes "x>y;" in random order, then a question "?s=". Each note says
+    "letter x leads to y", where y is another letter or a digit. Following the notes from s
+    (s -> l1 -> ... -> digit) takes `hops` steps, and each step needs the result of the one before.
+
+    Every puzzle contains:
+      - the asked chain, `hops` notes long, starting at s and ending in a digit;
+      - a twin chain of the same length, ending in a different digit (in 'mem', with the opposite
+        answer), so that answering for the longest chain without reading the question is at best a
+        coin flip between the two. The twin is left out where it does not fit (2 * hops > n_notes);
+        there the asked chain is the only longest chain and that shortcut solves the puzzle;
+      - distractor chains (1 to `max_distractor_len` notes, each ending in its own digit) filling
+        the remaining notes.
+    All letters that start a note are distinct and every chain ends in a different digit.
+
+    Variants:
+      - 'nomem': the target is the digit at the end of the asked chain (10 classes). Each step
+        needs only the note just read.
+      - 'mem':   every note on the asked chain whose source letter is in a-m is a "not". The value
+        starts as true and each "not" flips it; the target is 1 if it ends true, else 0 (2 classes).
+        The running true/false value must be carried from step to step.
+
+    Puzzles are generated once, from `seed`, so a split is reproducible. Pass the training split's
+    texts as `exclude` to drop exact duplicates from a test split.
+
+    Items are (input, target): input is a LongTensor of character ids (length n_notes * 4 + 3).
+    Per-puzzle metadata is kept on the dataset: `texts`, `hops_per_item`, `roles` (for each note in
+    string order: 'asked', 'twin' or 'distractor' and its position in its chain).
+    """
+    LETTERS = 'abcdefghijklmnopqrstuvwxyz'
+    DIGITS = '0123456789'
+    VOCAB = LETTERS + DIGITS + '>;?='
+    NEGATION_LETTERS = set('abcdefghijklm')
+
+    def __init__(self, variant='nomem', hops=(1, 2, 3), n_per_hop=10000, n_notes=8,
+                 max_distractor_len=3, twin=True, seed=0, exclude=None):
+        assert variant in ('nomem', 'mem'), variant
+        assert max(hops) <= n_notes, 'the asked chain must fit in n_notes'
+        self.variant, self.n_notes = variant, n_notes
+        self.max_distractor_len = max_distractor_len
+        self.twin = twin
+        self.seq_len = n_notes * 4 + 3
+        self.stoi = {c: i for i, c in enumerate(self.VOCAB)}
+        rng = random.Random(seed)
+        items = [self.make_puzzle(h, rng) for h in hops for _ in range(n_per_hop)]
+        rng.shuffle(items)
+        if exclude is not None:
+            exclude = set(exclude)
+            items = [it for it in items if it[0] not in exclude]
+        self.texts = [it[0] for it in items]
+        self.roles = [it[3] for it in items]
+        self.inputs = torch.tensor([[self.stoi[c] for c in t] for t in self.texts], dtype=torch.long)
+        self.targets = torch.tensor([it[1] for it in items], dtype=torch.long)
+        self.hops_per_item = torch.tensor([it[2] for it in items], dtype=torch.long)
+
+    @property
+    def n_classes(self):
+        return 10 if self.variant == 'nomem' else 2
+
+    def make_puzzle(self, h, rng):
+        letters = list(self.LETTERS); rng.shuffle(letters)
+        digits = list(self.DIGITS); rng.shuffle(digits)
+        asked = [letters.pop() for _ in range(h)] + [digits.pop()]
+        use_twin = self.twin and 2 * h <= self.n_notes   # the twin is left out where it does not fit
+        twin = [letters.pop() for _ in range(h)] + [digits.pop()] if use_twin else None
+        if use_twin and self.variant == 'mem' and self._n_not(twin) % 2 == self._n_not(asked) % 2:
+            # give the twin the opposite answer, so answering for the wrong chain is always wrong:
+            # swap its first letter for an unused letter from the other half of the alphabet
+            neg = twin[0] in self.NEGATION_LETTERS
+            j = next(i for i, c in enumerate(letters) if (c in self.NEGATION_LETTERS) != neg)
+            twin[0], letters[j] = letters[j], twin[0]
+        chains = [('asked', asked)] + ([('twin', twin)] if use_twin else [])
+        slots = self.n_notes - h - (h if use_twin else 0)
+        while slots > 0:
+            # each remaining chain needs its own digit: make this one long enough that the rest fit
+            min_len = max(1, slots - (len(digits) - 1) * self.max_distractor_len)
+            L = rng.randint(min_len, min(self.max_distractor_len, slots))
+            chains.append(('distractor', [letters.pop() for _ in range(L)] + [digits.pop()]))
+            slots -= L
+        notes = [(c[i], c[i + 1], kind, i) for kind, c in chains for i in range(len(c) - 1)]
+        rng.shuffle(notes)
+        text = ''.join(f'{a}>{b};' for a, b, _, _ in notes) + f'?{asked[0]}='
+        if self.variant == 'nomem':
+            target = int(asked[-1])
+        else:
+            target = int(self._n_not(asked) % 2 == 0)
+        return text, target, h, [(kind, i) for _, _, kind, i in notes]
+
+    @classmethod
+    def _n_not(cls, chain):
+        """Number of negations on a chain (its letters, excluding the final digit)."""
+        return sum(c in cls.NEGATION_LETTERS for c in chain[:-1])
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, idx):
+        return self.inputs[idx], self.targets[idx]
