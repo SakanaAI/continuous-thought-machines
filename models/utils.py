@@ -8,7 +8,7 @@ def compute_decay(T, params, clamp_lims=(0, 15)):
     This function computes exponential decays for learnable synchronisation 
     interactions between pairs of neurons. 
     """
-    assert len(clamp_lims), 'Clamp lims should be length 2'
+    assert len(clamp_lims) == 2, 'Clamp lims should be length 2'
     assert type(clamp_lims) == tuple, 'Clamp lims should be tuple'
     
     indices = torch.arange(T-1, -1, -1, device=params.device).reshape(T, 1).expand(T, params.shape[0])
@@ -31,8 +31,8 @@ def add_coord_dim(x, scaled=True):
     x_coords = torch.arange(W, device=x.device, dtype=x.dtype).repeat(H, 1)  # Shape (H, W)
     y_coords = torch.arange(H, device=x.device, dtype=x.dtype).unsqueeze(-1).repeat(1, W)  # Shape (H, W)
     if scaled:
-        x_coords /= (W-1)
-        y_coords /= (H-1)
+        x_coords /= max(W - 1, 1)
+        y_coords /= max(H - 1, 1)
     # Stack coordinates and expand dimensions
     coords = torch.stack((x_coords, y_coords), dim=-1)  # Shape (H, W, 2)
     coords = coords.unsqueeze(0)  # Shape (1, 1, H, W, 2)
@@ -62,10 +62,12 @@ def compute_normalized_entropy(logits, reduction='mean'):
 
     # Calculate the maximum possible entropy
     num_classes = preds.shape[-1]
-    max_entropy = torch.log(torch.tensor(num_classes, dtype=torch.float32))
-
-    # Normalize the entropy
-    normalized_entropy = entropy / max_entropy
+    if num_classes <= 1:
+        normalized_entropy = torch.zeros_like(entropy)
+    else:
+        max_entropy = torch.log(torch.tensor(num_classes, dtype=logits.dtype, device=logits.device))
+        # Normalize the entropy
+        normalized_entropy = entropy / max_entropy
     if len(logits.shape)>2 and reduction == 'mean':
         normalized_entropy = normalized_entropy.flatten(1).mean(-1)
 
